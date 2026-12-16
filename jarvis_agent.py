@@ -23,7 +23,8 @@ OWNER = "karanking222-prog"
 REPOS = [
     ("Pothigai Edit (India)", "women-lifestyle-hq"),
     ("Euro & UK Smart Desk", "euro-uk-hq"),
-    ("Smart Desk Tools Factory", "smart-tools-vault")
+    ("Smart Desk Tools Factory", "smart-tools-vault"),
+    ("UK/EU Contract & Grant Radar", "uk-eu-radar")
 ]
 
 def gh_request(path, method="GET", payload=None):
@@ -74,7 +75,7 @@ def get_repo_status(repo, state, auto_healed_list):
         if conclusion in ["failure", "cancelled", "timed_out"] and run_id not in healed_runs:
             if trigger_repo_workflow(repo):
                 healed_runs.append(run_id)
-                state["healed_run_ids"] = healed_runs[-30:]
+                state["healed_run_ids"] = healed_runs[-40:]
                 auto_healed_list.append(repo)
                 return "AUTO-HEALING", created + " UTC (Restarted)"
 
@@ -107,7 +108,7 @@ def get_repo_counts(repo):
         raw_p = base64.b64decode(pend_file["content"]).decode("utf-8")
         pdata = json.loads(raw_p)
         st = pdata.get("status", "unknown")
-        title = pdata.get("title", "")[:36]
+        title = pdata.get("title", "")[:34]
         if st == "pending":
             pending_state = f"WAITING YES ({title})"
         else:
@@ -197,7 +198,8 @@ def build_report(now_ist, state, auto_healed_list):
     lines.append("Quick Check Dashboards:")
     lines.append("- Blogger Stats: " + make_url("www" + DOT + "blogger" + DOT + "com"))
     lines.append("- Gumroad Sales: " + make_url("app" + DOT + "gumroad" + DOT + "com", "dashboard"))
-    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 3 engines).")
+    lines.append("- Radar Free Preview: " + make_url("karanking222-prog" + DOT + "github" + DOT + "io", "uk-eu-radar"))
+    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 4 engines).")
     return "\n".join(lines)
 
 def main():
@@ -214,7 +216,7 @@ def main():
     if cmd == "RETRY":
         for _, repo in REPOS:
             trigger_repo_workflow(repo)
-        send_tg("J.A.R.V.I.S.: Assembled and triggered all 3 engines now. Approval drafts incoming shortly.")
+        send_tg("J.A.R.V.I.S.: Assembled and triggered all 4 engines now. Approval drafts incoming shortly.")
 
     auto_healed = []
     report = build_report(now_ist, state, auto_healed)
@@ -224,7 +226,7 @@ def main():
         send_tg(f"J.A.R.V.I.S. AUTO-HEAL: Detected failure in [{names}] and restarted automatically. Final approval draft will arrive in Telegram once finished.")
 
     is_evening_briefing = (now_ist.hour >= 20 and state.get("last_daily_report") != today_str)
-    is_dispatch = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
+    is_dispatch = False
 
     if cmd in ["REPORT", "RETRY"] or is_evening_briefing or is_dispatch:
         send_tg(report)
