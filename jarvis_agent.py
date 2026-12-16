@@ -26,35 +26,73 @@ REPOS = [
     ("Smart Desk Tools Factory", "smart-tools-vault")
 ]
 
-def gh_get(path):
+def gh_request(path, method="GET", payload=None):
     url = GH_API + SLASH + path.lstrip(SLASH)
-    req = urllib.request.Request(url, headers={
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {GH_PAT}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "JarvisCommandAgent"
+        "User-Agent": "JarvisCommandAgent",
+        "Content-Type": "application/json"
     })
     with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode())
+        raw = r.read().decode()
+        return json.loads(raw) if raw else {}
 
-def get_repo_status(repo):
+def send_tg(text):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    payload = json.dumps({"chat_id": TG_CHAT_ID, "text": text}).encode("utf-8")
+    req = urllib.request.Request(f"{TG_API}/sendMessage", data=payload, headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=20)
+
+def trigger_repo_workflow(repo):
     try:
-        runs = gh_get(f"repos/{OWNER}/{repo}/actions/runs?per_page=1").get("workflow_runs", [])
+        wfs = gh_request(f"repos/{OWNER}/{repo}/actions/workflows").get("workflows", [])
+        active_wfs = [w for w in wfs if w.get("state") == "active"]
+        if not active_wfs:
+            return False
+        wf_id = active_wfs[0]["id"]
+        gh_request(f"repos/{OWNER}/{repo}/actions/workflows/{wf_id}/dispatches", method="POST", payload={"ref": "main"})
+        return True
+    except Exception as e:
+        print(f"Dispatch failed for {repo}:", e)
+        return False
+
+def get_repo_status(repo, state, auto_healed_list):
+    try:
+        runs = gh_request(f"repos/{OWNER}/{repo}/actions/runs?per_page=1").get("workflow_runs", [])
         if not runs:
             return "NO RUNS", "Never triggered"
         latest = runs[0]
+        run_id = str(latest.get("id", ""))
         status = latest.get("status", "")
         conclusion = latest.get("conclusion") or status
         created = latest.get("created_at", "")[:16].replace("T", " ")
-        icon = "GREEN" if conclusion == "success" else ("RUNNING" if status == "in_progress" else f"ALERT ({conclusion})")
+
+        healed_runs = state.setdefault("healed_run_ids", [])
+        if conclusion in ["failure", "cancelled", "timed_out"] and run_id not in healed_runs:
+            if trigger_repo_workflow(repo):
+                healed_runs.append(run_id)
+                state["healed_run_ids"] = healed_runs[-30:]
+                auto_healed_list.append(repo)
+                return "AUTO-HEALING", created + " UTC (Restarted)"
+
+        if conclusion == "success":
+            icon = "GREEN"
+        elif status in ["in_progress", "queued"]:
+            icon = "RUNNING"
+        else:
+            icon = f"ALERT ({conclusion})"
         return icon, created + " UTC"
     except Exception as e:
         return "ERROR", str(e)[:40]
 
 def get_repo_counts(repo):
     total = 0
-    pending_state = "None"
+    pending_state = "Idle"
     try:
-        hist_file = gh_get(f"repos/{OWNER}/{repo}/contents/history.json")
+        hist_file = gh_request(f"repos/{OWNER}/{repo}/contents/history.json")
         raw = base64.b64decode(hist_file["content"]).decode("utf-8")
         data = json.loads(raw)
         if isinstance(data, list):
@@ -65,11 +103,11 @@ def get_repo_counts(repo):
         total = 0
 
     try:
-        pend_file = gh_get(f"repos/{OWNER}/{repo}/contents/pending_post.json")
+        pend_file = gh_request(f"repos/{OWNER}/{repo}/contents/pending_post.json")
         raw_p = base64.b64decode(pend_file["content"]).decode("utf-8")
         pdata = json.loads(raw_p)
         st = pdata.get("status", "unknown")
-        title = pdata.get("title", "")[:38]
+        title = pdata.get("title", "")[:36]
         if st == "pending":
             pending_state = f"WAITING YES ({title})"
         else:
@@ -80,43 +118,62 @@ def get_repo_counts(repo):
 
 def get_tg_subscribers():
     if not TG_BOT_TOKEN or not TG_CHANNEL_ID:
-        return "N/A"
+        return None
     try:
         url = f"{TG_API}/getChatMemberCount?chat_id={TG_CHANNEL_ID}"
         res = json.loads(urllib.request.urlopen(url, timeout=15).read().decode())
         if res.get("ok"):
-            return str(res["result"])
-    except Exception as e:
-        return f"Err ({str(e)[:20]})"
-    return "N/A"
+            return int(res["result"])
+    except Exception:
+        pass
+    return None
 
-def check_manual_command():
+def check_manual_commands():
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        return False
+        return None
     try:
         res = json.loads(urllib.request.urlopen(f"{TG_API}/getUpdates", timeout=15).read().decode())
+        cmd_found = None
+        max_uid = None
         for upd in res.get("result", []):
             msg = upd.get("message") or {}
             cid = str(msg.get("chat", {}).get("id", ""))
             txt = (msg.get("text") or "").strip().upper()
-            if cid == str(TG_CHAT_ID) and txt in ["REPORT", "STATUS", "JARVIS", "/STATUS", "/REPORT"]:
-                uid = upd["update_id"]
-                urllib.request.urlopen(f"{TG_API}/getUpdates?offset={uid + 1}", timeout=10)
-                return True
+            if cid == str(TG_CHAT_ID):
+                if txt in ["REPORT", "STATUS", "JARVIS", "/STATUS", "/REPORT"]:
+                    cmd_found = "REPORT"
+                    max_uid = upd["update_id"]
+                elif txt in ["RETRY", "ASSEMBLE", "/RETRY"]:
+                    cmd_found = "RETRY"
+                    max_uid = upd["update_id"]
+        if max_uid is not None:
+            urllib.request.urlopen(f"{TG_API}/getUpdates?offset={max_uid + 1}", timeout=10)
+        return cmd_found
     except Exception:
         pass
-    return False
+    return None
 
-def build_report(now_ist):
+def build_report(now_ist, state, auto_healed_list):
     subs = get_tg_subscribers()
+    prev_subs = state.get("last_subs")
+    if subs is not None:
+        diff = subs - prev_subs if isinstance(prev_subs, int) else 0
+        diff_str = f" (+{diff} today)" if diff > 0 else ""
+        sub_line = f"Telegram Channel ({TG_CHANNEL_ID}): {subs} subscribers{diff_str}"
+        state["last_subs"] = subs
+    else:
+        sub_line = f"Telegram Channel ({TG_CHANNEL_ID}): N/A"
+
     lines = [
         f"J.A.R.V.I.S. COMMAND REPORT ({now_ist.strftime('%d %b %Y, %I:%M %p')} IST)",
         "----------------------------------------",
-        f"Telegram Channel ({TG_CHANNEL_ID}): {subs} subscribers",
+        sub_line,
         ""
     ]
+
+    milestones = []
     for label, repo in REPOS:
-        health, last_run = get_repo_status(repo)
+        health, last_run = get_repo_status(repo, state, auto_healed_list)
         total, pstate = get_repo_counts(repo)
         lines.append(f"[{health}] {label}")
         lines.append(f"  - Total Live Assets: {total}")
@@ -124,10 +181,23 @@ def build_report(now_ist):
         lines.append(f"  - Last Engine Check: {last_run}")
         lines.append("")
 
+        if repo == "women-lifestyle-hq" and total >= 10:
+            milestones.append("MILESTONE UNLOCKED: Apply to Amazon Associates India for Pothigai Edit!")
+        if repo == "euro-uk-hq" and total >= 10:
+            milestones.append("MILESTONE UNLOCKED: Reapply to PartnerStack & Impact.com for Euro & UK Smart Desk!")
+        if repo == "euro-uk-hq" and total >= 15:
+            milestones.append("MILESTONE UNLOCKED: Apply to Google AdSense for Euro & UK Smart Desk!")
+
+    if milestones:
+        lines.append("AFFILIATE MILESTONE ALERTS:")
+        for m in milestones:
+            lines.append("- " + m)
+        lines.append("")
+
     lines.append("Quick Check Dashboards:")
     lines.append("- Blogger Stats: " + make_url("www" + DOT + "blogger" + DOT + "com"))
     lines.append("- Gumroad Sales: " + make_url("app" + DOT + "gumroad" + DOT + "com", "dashboard"))
-    lines.append("\nReply REPORT anytime for an instant re-scan.")
+    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 3 engines).")
     return "\n".join(lines)
 
 def main():
@@ -140,24 +210,30 @@ def main():
         with open("jarvis_state.json", "r", encoding="utf-8") as f:
             state = json.load(f)
 
-    manual_req = check_manual_command()
+    cmd = check_manual_commands()
+    if cmd == "RETRY":
+        for _, repo in REPOS:
+            trigger_repo_workflow(repo)
+        send_tg("J.A.R.V.I.S.: Assembled and triggered all 3 engines now. Approval drafts incoming shortly.")
+
+    auto_healed = []
+    report = build_report(now_ist, state, auto_healed)
+
+    if auto_healed:
+        names = ", ".join(auto_healed)
+        send_tg(f"J.A.R.V.I.S. AUTO-HEAL: Detected failure in [{names}] and restarted automatically. Final approval draft will arrive in Telegram once finished.")
+
     is_evening_briefing = (now_ist.hour >= 20 and state.get("last_daily_report") != today_str)
     is_dispatch = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
 
-    if not (manual_req or is_evening_briefing or is_dispatch):
-        print("No command or scheduled briefing due right now.")
-        return
+    if cmd in ["REPORT", "RETRY"] or is_evening_briefing or is_dispatch:
+        send_tg(report)
+        if is_evening_briefing:
+            state["last_daily_report"] = today_str
 
-    report = build_report(now_ist)
-    payload = json.dumps({"chat_id": TG_CHAT_ID, "text": report}).encode("utf-8")
-    req = urllib.request.Request(f"{TG_API}/sendMessage", data=payload, headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req, timeout=20)
+    with open("jarvis_state.json", "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
 
-    if is_evening_briefing:
-        state["last_daily_report"] = today_str
-        with open("jarvis_state.json", "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-
-    print("J.A.R.V.I.S. report dispatched.")
+    print("J.A.R.V.I.S. check complete.")
 
 main()
