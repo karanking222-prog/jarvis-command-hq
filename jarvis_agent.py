@@ -129,26 +129,28 @@ def get_tg_subscribers():
         pass
     return None
 
-def check_manual_commands():
+def check_manual_commands(state):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return None
+    last_msg_id = int(state.get("last_cmd_msg_id", 0))
     try:
         res = json.loads(urllib.request.urlopen(f"{TG_API}/getUpdates", timeout=15).read().decode())
         cmd_found = None
-        max_uid = None
+        newest_id = last_msg_id
         for upd in res.get("result", []):
             msg = upd.get("message") or {}
             cid = str(msg.get("chat", {}).get("id", ""))
+            mid = int(msg.get("message_id", 0))
             txt = (msg.get("text") or "").strip().upper()
-            if cid == str(TG_CHAT_ID):
+            if cid == str(TG_CHAT_ID) and mid > last_msg_id:
                 if txt in ["REPORT", "STATUS", "JARVIS", "/STATUS", "/REPORT"]:
                     cmd_found = "REPORT"
-                    max_uid = upd["update_id"]
+                    newest_id = max(newest_id, mid)
                 elif txt in ["RETRY", "ASSEMBLE", "/RETRY"]:
                     cmd_found = "RETRY"
-                    max_uid = upd["update_id"]
-        if max_uid is not None:
-            urllib.request.urlopen(f"{TG_API}/getUpdates?offset={max_uid + 1}", timeout=10)
+                    newest_id = max(newest_id, mid)
+        if newest_id > last_msg_id:
+            state["last_cmd_msg_id"] = newest_id
         return cmd_found
     except Exception:
         pass
@@ -212,7 +214,7 @@ def main():
         with open("jarvis_state.json", "r", encoding="utf-8") as f:
             state = json.load(f)
 
-    cmd = check_manual_commands()
+    cmd = check_manual_commands(state)
     if cmd == "RETRY":
         for _, repo in REPOS:
             trigger_repo_workflow(repo)
@@ -226,9 +228,8 @@ def main():
         send_tg(f"J.A.R.V.I.S. AUTO-HEAL: Detected failure in [{names}] and restarted automatically. Final approval draft will arrive in Telegram once finished.")
 
     is_evening_briefing = (now_ist.hour >= 20 and state.get("last_daily_report") != today_str)
-    is_dispatch = False
 
-    if cmd in ["REPORT", "RETRY"] or is_evening_briefing or is_dispatch:
+    if cmd in ["REPORT", "RETRY"] or is_evening_briefing:
         send_tg(report)
         if is_evening_briefing:
             state["last_daily_report"] = today_str
