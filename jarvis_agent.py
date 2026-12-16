@@ -24,7 +24,8 @@ REPOS = [
     ("Pothigai Edit (India)", "women-lifestyle-hq"),
     ("Euro & UK Smart Desk", "euro-uk-hq"),
     ("Smart Desk Tools Factory", "smart-tools-vault"),
-    ("UK/EU Contract & Grant Radar", "uk-eu-radar")
+    ("UK/EU Contract & Grant Radar", "uk-eu-radar"),
+    ("UK/EU RapidAPI Data Engine", "uk-eu-data-api")
 ]
 
 def gh_request(path, method="GET", payload=None):
@@ -50,7 +51,7 @@ def send_tg(text):
 def trigger_repo_workflow(repo):
     try:
         wfs = gh_request(f"repos/{OWNER}/{repo}/actions/workflows").get("workflows", [])
-        active_wfs = [w for w in wfs if w.get("state") == "active"]
+        active_wfs = [w for w in wfs if w.get("state") == "active" and "pages" not in w.get("name", "").lower()]
         if not active_wfs:
             return False
         wf_id = active_wfs[0]["id"]
@@ -90,6 +91,8 @@ def get_repo_status(repo, state, auto_healed_list):
         return "ERROR", str(e)[:40]
 
 def get_repo_counts(repo):
+    if repo == "uk-eu-data-api":
+        return 3, "3 Live JSON Endpoints (Auto)"
     total = 0
     pending_state = "Idle"
     try:
@@ -200,8 +203,8 @@ def build_report(now_ist, state, auto_healed_list):
     lines.append("Quick Check Dashboards:")
     lines.append("- Blogger Stats: " + make_url("www" + DOT + "blogger" + DOT + "com"))
     lines.append("- Gumroad Sales: " + make_url("app" + DOT + "gumroad" + DOT + "com", "dashboard"))
-    lines.append("- Radar Free Preview: " + make_url("karanking222-prog" + DOT + "github" + DOT + "io", "uk-eu-radar"))
-    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 4 engines).")
+    lines.append("- RapidAPI Studio: " + make_url("rapidapi" + DOT + "com", "studio"))
+    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 5 engines).")
     return "\n".join(lines)
 
 def main():
@@ -218,7 +221,7 @@ def main():
     if cmd == "RETRY":
         for _, repo in REPOS:
             trigger_repo_workflow(repo)
-        send_tg("J.A.R.V.I.S.: Assembled and triggered all 4 engines now. Approval drafts incoming shortly.")
+        send_tg("J.A.R.V.I.S.: Assembled and triggered all 5 engines now. Approval drafts incoming shortly.")
 
     auto_healed = []
     report = build_report(now_ist, state, auto_healed)
