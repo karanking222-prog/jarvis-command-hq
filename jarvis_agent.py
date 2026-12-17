@@ -34,7 +34,7 @@ def gh_request(path, method="GET", payload=None):
     req = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {GH_PAT}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "JarvisCommandAgent",
+        "User-Agent": "JarvisDeepHealAgent",
         "Content-Type": "application/json"
     })
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -61,64 +61,108 @@ def trigger_repo_workflow(repo):
         print(f"Dispatch failed for {repo}:", e)
         return False
 
-def get_repo_status(repo, state, auto_healed_list):
+def delete_repo_file(repo, filepath, sha, message):
+    try:
+        gh_request(f"repos/{OWNER}/{repo}/contents/{filepath}", method="DELETE", payload={"message": message, "sha": sha})
+        return True
+    except Exception as e:
+        print(f"Delete failed for {repo}/{filepath}:", e)
+        return False
+
+def check_image_alive(img_url):
+    if not img_url or not img_url.startswith("http"):
+        return True
+    try:
+        req = urllib.request.Request(img_url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def inspect_and_heal_repo(repo, now_utc, state, heal_logs):
+    health = "GREEN"
+    last_run = "Unknown"
     try:
         runs = gh_request(f"repos/{OWNER}/{repo}/actions/runs?per_page=1").get("workflow_runs", [])
-        if not runs:
-            return "NO RUNS", "Never triggered"
-        latest = runs[0]
-        run_id = str(latest.get("id", ""))
-        status = latest.get("status", "")
-        conclusion = latest.get("conclusion") or status
-        created = latest.get("created_at", "")[:16].replace("T", " ")
+        if runs:
+            latest = runs[0]
+            run_id = str(latest.get("id", ""))
+            status = latest.get("status", "")
+            conclusion = latest.get("conclusion") or status
+            created_str = latest.get("created_at", "")
+            last_run = created_str[:16].replace("T", " ") + " UTC"
 
-        healed_runs = state.setdefault("healed_run_ids", [])
-        if conclusion in ["failure", "cancelled", "timed_out"] and run_id not in healed_runs:
-            if trigger_repo_workflow(repo):
-                healed_runs.append(run_id)
-                state["healed_run_ids"] = healed_runs[-40:]
-                auto_healed_list.append(repo)
-                return "AUTO-HEALING", created + " UTC (Restarted)"
-
-        if conclusion == "success":
-            icon = "GREEN"
-        elif status in ["in_progress", "queued"]:
-            icon = "RUNNING"
-        else:
-            icon = f"ALERT ({conclusion})"
-        return icon, created + " UTC"
+            healed_runs = state.setdefault("healed_run_ids", [])
+            if conclusion in ["failure", "cancelled", "timed_out"] and run_id not in healed_runs:
+                if trigger_repo_workflow(repo):
+                    healed_runs.append(run_id)
+                    state["healed_run_ids"] = healed_runs[-50:]
+                    heal_logs.append(f"{repo}: Restarted failed run #{run_id}")
+                    health = "AUTO-HEALED"
+            elif conclusion == "success":
+                health = "GREEN"
+            elif status in ["in_progress", "queued"]:
+                health = "RUNNING"
+            else:
+                health = f"ALERT ({conclusion})"
     except Exception as e:
-        return "ERROR", str(e)[:40]
+        health = "API-ERR"
+        last_run = str(e)[:30]
 
-def get_repo_counts(repo):
     if repo == "uk-eu-data-api":
-        return 3, "3 Live JSON Endpoints (Auto)"
+        return health, 4, "4 Live JSON Endpoints (Auto)", last_run
+
     total = 0
-    pending_state = "Idle"
+    past_titles = set()
     try:
         hist_file = gh_request(f"repos/{OWNER}/{repo}/contents/history.json")
-        raw = base64.b64decode(hist_file["content"]).decode("utf-8")
-        data = json.loads(raw)
-        if isinstance(data, list):
-            total = len(data)
-        elif isinstance(data, dict):
-            total = len(data.get("tools", []))
+        raw_h = base64.b64decode(hist_file["content"]).decode("utf-8")
+        hdata = json.loads(raw_h)
+        items = hdata if isinstance(hdata, list) else hdata.get("tools", [])
+        total = len(items)
+        for it in items:
+            if isinstance(it, dict) and it.get("title"):
+                past_titles.add(it["title"].strip().lower())
     except Exception:
         total = 0
 
+    pstate = "Idle"
     try:
         pend_file = gh_request(f"repos/{OWNER}/{repo}/contents/pending_post.json")
+        sha = pend_file.get("sha", "")
         raw_p = base64.b64decode(pend_file["content"]).decode("utf-8")
         pdata = json.loads(raw_p)
         st = pdata.get("status", "unknown")
-        title = pdata.get("title", "")[:34]
+        title = pdata.get("title", "")
+        img_url = pdata.get("image_url", "")
+        pdate = pdata.get("date", "")
+
         if st == "pending":
-            pending_state = f"WAITING YES ({title})"
+            is_dup = title.strip().lower() in past_titles
+            bad_img = (img_url and not check_image_alive(img_url))
+            stale = False
+            try:
+                dt_p = datetime.datetime.strptime(pdate, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+                if (now_utc - dt_p).days >= 2:
+                    stale = True
+            except Exception:
+                pass
+
+            if is_dup or bad_img or stale:
+                reason = "duplicate title" if is_dup else ("broken image" if bad_img else "stale draft >48h")
+                if delete_repo_file(repo, "pending_post.json", sha, f"JARVIS auto-heal: {reason}"):
+                    trigger_repo_workflow(repo)
+                    heal_logs.append(f"{repo}: Cleared bad draft ({reason}) & regenerated")
+                    health = "DEEP-HEALED"
+                    pstate = f"Regenerating ({reason})"
+            else:
+                pstate = f"WAITING YES ({title[:30]})"
         else:
-            pending_state = f"Published ({title})"
+            pstate = f"Published ({title[:30]})"
     except Exception:
-        pending_state = "Idle"
-    return total, pending_state
+        pstate = "Idle"
+
+    return health, total, pstate, last_run
 
 def get_tg_subscribers():
     if not TG_BOT_TOKEN or not TG_CHANNEL_ID:
@@ -159,58 +203,10 @@ def check_manual_commands(state):
         pass
     return None
 
-def build_report(now_ist, state, auto_healed_list):
-    subs = get_tg_subscribers()
-    prev_subs = state.get("last_subs")
-    if subs is not None:
-        diff = subs - prev_subs if isinstance(prev_subs, int) else 0
-        diff_str = f" (+{diff} today)" if diff > 0 else ""
-        sub_line = f"Telegram Channel ({TG_CHANNEL_ID}): {subs} subscribers{diff_str}"
-        state["last_subs"] = subs
-    else:
-        sub_line = f"Telegram Channel ({TG_CHANNEL_ID}): N/A"
-
-    lines = [
-        f"J.A.R.V.I.S. COMMAND REPORT ({now_ist.strftime('%d %b %Y, %I:%M %p')} IST)",
-        "----------------------------------------",
-        sub_line,
-        ""
-    ]
-
-    milestones = []
-    for label, repo in REPOS:
-        health, last_run = get_repo_status(repo, state, auto_healed_list)
-        total, pstate = get_repo_counts(repo)
-        lines.append(f"[{health}] {label}")
-        lines.append(f"  - Total Live Assets: {total}")
-        lines.append(f"  - Queue State: {pstate}")
-        lines.append(f"  - Last Engine Check: {last_run}")
-        lines.append("")
-
-        if repo == "women-lifestyle-hq" and total >= 10:
-            milestones.append("MILESTONE UNLOCKED: Apply to Amazon Associates India for Pothigai Edit!")
-        if repo == "euro-uk-hq" and total >= 10:
-            milestones.append("MILESTONE UNLOCKED: Reapply to PartnerStack & Impact.com for Euro & UK Smart Desk!")
-        if repo == "euro-uk-hq" and total >= 15:
-            milestones.append("MILESTONE UNLOCKED: Apply to Google AdSense for Euro & UK Smart Desk!")
-
-    if milestones:
-        lines.append("AFFILIATE MILESTONE ALERTS:")
-        for m in milestones:
-            lines.append("- " + m)
-        lines.append("")
-
-    lines.append("Quick Check Dashboards:")
-    lines.append("- Blogger Stats: " + make_url("www" + DOT + "blogger" + DOT + "com"))
-    lines.append("- Gumroad Sales: " + make_url("app" + DOT + "gumroad" + DOT + "com", "dashboard"))
-    lines.append("- RapidAPI Studio: " + make_url("rapidapi" + DOT + "com", "studio"))
-    lines.append("\nCommands: Reply REPORT (live scan) or RETRY (force-run all 5 engines).")
-    return "\n".join(lines)
-
 def main():
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-    now_ist = datetime.datetime.now(ist)
-    today_str = now_ist.strftime("%Y-%m-%d")
+    now_ist = now_utc.astimezone(ist)
 
     state = {}
     if os.path.exists("jarvis_state.json"):
@@ -221,25 +217,48 @@ def main():
     if cmd == "RETRY":
         for _, repo in REPOS:
             trigger_repo_workflow(repo)
-        send_tg("J.A.R.V.I.S.: Assembled and triggered all 5 engines now. Approval drafts incoming shortly.")
+        send_tg("J.A.R.V.I.S.: Assembled & triggered all 5 engines now.")
 
-    auto_healed = []
-    report = build_report(now_ist, state, auto_healed)
+    heal_logs = []
+    subs = get_tg_subscribers()
+    prev_subs = state.get("last_subs")
+    if subs is not None:
+        diff = subs - prev_subs if isinstance(prev_subs, int) else 0
+        diff_str = f" (+{diff})" if diff > 0 else ""
+        sub_line = f"Telegram ({TG_CHANNEL_ID}): {subs} subscribers{diff_str}"
+        state["last_subs"] = subs
+    else:
+        sub_line = f"Telegram ({TG_CHANNEL_ID}): N/A"
 
-    if auto_healed:
-        names = ", ".join(auto_healed)
-        send_tg(f"J.A.R.V.I.S. AUTO-HEAL: Detected failure in [{names}] and restarted automatically. Final approval draft will arrive in Telegram once finished.")
+    lines = [
+        f"J.A.R.V.I.S. 30-MIN COMMAND REPORT ({now_ist.strftime('%I:%M %p')} IST)",
+        "----------------------------------------",
+        sub_line,
+        ""
+    ]
 
-    is_evening_briefing = (now_ist.hour >= 20 and state.get("last_daily_report") != today_str)
+    for label, repo in REPOS:
+        health, total, pstate, last_run = inspect_and_heal_repo(repo, now_utc, state, heal_logs)
+        lines.append(f"[{health}] {label}")
+        lines.append(f"  - Live Assets: {total} | State: {pstate}")
+        lines.append(f"  - Last Check: {last_run}")
 
-    if cmd in ["REPORT", "RETRY"] or is_evening_briefing:
-        send_tg(report)
-        if is_evening_briefing:
-            state["last_daily_report"] = today_str
+    if heal_logs:
+        lines.append("\nAUTO-HEAL ACTIONS TAKEN:")
+        for h in heal_logs:
+            lines.append("- " + h)
+
+    last_report_ts = float(state.get("last_30m_report_ts", 0))
+    now_ts = now_utc.timestamp()
+    due_30m = (now_ts - last_report_ts) >= 1680
+
+    if cmd in ["REPORT", "RETRY"] or heal_logs or due_30m:
+        send_tg("\n".join(lines))
+        state["last_30m_report_ts"] = now_ts
 
     with open("jarvis_state.json", "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
-    print("J.A.R.V.I.S. check complete.")
+    print("J.A.R.V.I.S. deep inspection complete.")
 
 main()
