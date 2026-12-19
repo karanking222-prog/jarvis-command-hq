@@ -179,6 +179,11 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "google-gen
 from google import genai
 from groq import Groq
 
+LT, GT = chr(60), chr(62)
+def tag_el(name, inner, attrs=""):
+    sp = (" " + attrs) if attrs else ""
+    return f"{LT}{name}{sp}{GT}{inner}{LT}/{name}{GT}"
+
 def host(rev):
     return "https" + chr(58) + chr(47) + chr(47) + rev[::-1]
 
@@ -208,10 +213,4 @@ TOPICS = [
     ("Soft cotton hair scrunchies and claw clips that prevent breakage under 399", "hair scrunchies", "hair scrunchie")
 ]
 BANNED = ["delve", "elevate", "game-changer", "game changer", "unlock", "tapestry", "testament"]
-
-def load_json(path, default):
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return default
 
