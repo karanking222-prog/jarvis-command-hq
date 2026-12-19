@@ -28,6 +28,8 @@ REPOS = [
     ("UK/EU RapidAPI Data Engine", "uk-eu-data-api")
 ]
 
+RECURRING_TITLE_REPOS = {"uk-eu-radar"}
+
 def gh_request(path, method="GET", payload=None):
     url = GH_API + SLASH + path.lstrip(SLASH)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -79,7 +81,7 @@ def check_image_alive(img_url):
     except Exception:
         return False
 
-def inspect_and_heal_repo(repo, now_utc, state, heal_logs):
+def inspect_and_heal_repo(repo, now_utc, today_ist_str, state, heal_logs):
     health = "GREEN"
     last_run = "Unknown"
     try:
@@ -138,7 +140,7 @@ def inspect_and_heal_repo(repo, now_utc, state, heal_logs):
         pdate = pdata.get("date", "")
 
         if st == "pending":
-            is_dup = title.strip().lower() in past_titles
+            is_dup = (repo not in RECURRING_TITLE_REPOS) and (title.strip().lower() in past_titles)
             bad_img = (img_url and not check_image_alive(img_url))
             stale = False
             try:
@@ -148,9 +150,14 @@ def inspect_and_heal_repo(repo, now_utc, state, heal_logs):
             except Exception:
                 pass
 
-            if is_dup or bad_img or stale:
+            heal_key = f"{today_ist_str}:{repo}"
+            healed_drafts = state.setdefault("healed_draft_keys", [])
+
+            if (is_dup or bad_img or stale) and heal_key not in healed_drafts:
                 reason = "duplicate title" if is_dup else ("broken image" if bad_img else "stale draft >48h")
                 if delete_repo_file(repo, "pending_post.json", sha, f"JARVIS auto-heal: {reason}"):
+                    healed_drafts.append(heal_key)
+                    state["healed_draft_keys"] = healed_drafts[-50:]
                     trigger_repo_workflow(repo)
                     heal_logs.append(f"{repo}: Cleared bad draft ({reason}) & regenerated")
                     health = "DEEP-HEALED"
@@ -207,6 +214,7 @@ def main():
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     now_ist = now_utc.astimezone(ist)
+    today_ist_str = now_ist.strftime("%Y-%m-%d")
 
     state = {}
     if os.path.exists("jarvis_state.json"):
@@ -231,14 +239,14 @@ def main():
         sub_line = f"Telegram ({TG_CHANNEL_ID}): N/A"
 
     lines = [
-        f"J.A.R.V.I.S. 30-MIN COMMAND REPORT ({now_ist.strftime('%I:%M %p')} IST)",
+        f"J.A.R.V.I.S. COMMAND REPORT ({now_ist.strftime('%I:%M %p')} IST)",
         "----------------------------------------",
         sub_line,
         ""
     ]
 
     for label, repo in REPOS:
-        health, total, pstate, last_run = inspect_and_heal_repo(repo, now_utc, state, heal_logs)
+        health, total, pstate, last_run = inspect_and_heal_repo(repo, now_utc, today_ist_str, state, heal_logs)
         lines.append(f"[{health}] {label}")
         lines.append(f"  - Live Assets: {total} | State: {pstate}")
         lines.append(f"  - Last Check: {last_run}")
@@ -248,17 +256,3 @@ def main():
         for h in heal_logs:
             lines.append("- " + h)
 
-    last_report_ts = float(state.get("last_30m_report_ts", 0))
-    now_ts = now_utc.timestamp()
-    due_30m = (now_ts - last_report_ts) >= 1680
-
-    if cmd in ["REPORT", "RETRY"] or heal_logs or due_30m:
-        send_tg("\n".join(lines))
-        state["last_30m_report_ts"] = now_ts
-
-    with open("jarvis_state.json", "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-
-    print("J.A.R.V.I.S. deep inspection complete.")
-
-main()
