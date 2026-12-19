@@ -3,13 +3,13 @@ name: JARVIS Commander Agent
 on:
   workflow_dispatch:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/30 * * * *'
 
 permissions:
   contents: write
 
 jobs:
-  command-briefing:
+  jarvis-command:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,16 +20,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run JARVIS Commander
+      - name: Run Fleet Upgrade & JARVIS Commander
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-        run: python jarvis_agent.py
+        run: |
+          python fleet_upgrade.py
+          python jarvis_agent.py
 
-      - name: Save briefing state
+      - name: Commit and push JARVIS state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@https://github.com"
